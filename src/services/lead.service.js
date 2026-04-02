@@ -24,28 +24,39 @@ class LeadService {
     }
 
     async createLead(data, creator) {
-        const { id: creatorId, role: creatorRole, manager_id: creatorManagerId } = creator;
-
-        let owner_id = null;
-        let manager_id = null;
-
-        // Normalize Role for comparison
-        const role = creatorRole.toUpperCase();
-
-        // Creation Rules
-        if (role === 'AGENT') {
-            owner_id = creatorId;
-            manager_id = creatorManagerId;
-        } else if (role === 'MANAGER') {
-            manager_id = creatorId;
-        }
+        const { id: creatorId, role: creatorRole } = creator;
 
         // Clean up data to avoid passing unknown/legacy fields to Prisma
         const { assignedAgentId, created_by, assigned_to, ...cleanData } = data;
 
-        // Allow manual assignment override (e.g. from Super Admin simulation)
-        if (assignedAgentId) {
-            owner_id = parseInt(assignedAgentId, 10);
+        let owner_id = null;
+        let manager_id = null;
+        const role = creatorRole.toUpperCase();
+
+        // 1. Resolve Owner and Manager Atomically
+        if (role === 'AGENT') {
+            owner_id = creatorId;
+            // Fetch creator's manager to be sure it's dynamic
+            const creatorUser = await prisma.user.findUnique({ where: { id: creatorId } });
+            manager_id = creatorUser?.manager_id || null;
+        } else {
+            // Manager or Admin context: Use explicitly assigned agent or default to null
+            owner_id = assignedAgentId ? parseInt(assignedAgentId, 10) : (data.owner_id ? parseInt(data.owner_id, 10) : null);
+            
+            if (owner_id) {
+                const assignedAgent = await prisma.user.findUnique({ where: { id: owner_id } });
+                manager_id = assignedAgent?.manager_id || (role === 'MANAGER' ? creatorId : null);
+            } else if (role === 'MANAGER') {
+                manager_id = creatorId;
+            }
+        }
+
+        // 2. Asset Integrity: Validate Property Link (Mandatory Rule #10)
+        if (cleanData.property_id) {
+            const propertyId = parseInt(cleanData.property_id);
+            const property = await prisma.property.findUnique({ where: { id: propertyId } });
+            if (!property) throw new Error(`Asset Error: Property ID #${propertyId} does not exist in the professional portfolio.`);
+            cleanData.property_id = propertyId;
         }
 
         const lead = await prisma.lead.create({

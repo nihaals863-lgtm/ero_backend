@@ -101,6 +101,7 @@ class ContactService {
             team_id: data.teamId ? parseInt(data.teamId) : null,
             lead_id: sourceLeadId ? parseInt(sourceLeadId) : null,
             created_from_lead_id: sourceLeadId ? parseInt(sourceLeadId) : null,
+            agent_id: data.agent_id || data.agentId || assignedToId,
             assigned_to: assignedToId,
             is_internal: data.is_internal === true // Support manual internal flag if needed, usually false
         };
@@ -154,7 +155,7 @@ class ContactService {
         const where = {
             isDeleted: false,
             is_internal: false, // Strict Isolation: Never show internal testers/agents in client list
-            role: { in: ['BUYER', 'SELLER', 'BOTH'] }, // Mandatory Requirement: External clients only
+            role: { in: ['BUYER', 'SELLER'] }, // Mandatory Requirement: External clients only
             ...(role === 'SUPER_ADMIN' ? {} : 
                 role === 'MANAGER' ? {
                     OR: [
@@ -201,10 +202,9 @@ class ContactService {
 
         // Whitelist only valid schema fields
         const validFields = [
-            'name', 'email', 'phone', 'source', 'message', 'role', 'status',
             'team_id', 'lead_id', 'created_from_lead_id', 'assigned_to', 'isDeleted',
             'tags', 'notes', 'documents', 'buyerDetails', 'sellerDetails', 
-            'leadDetails', 'companyDetails'
+            'leadDetails', 'companyDetails', 'agent_id'
         ];
 
         const updateData = {};

@@ -40,7 +40,8 @@ class PropertyController {
                 data: { property }
             });
         } catch (error) {
-            res.status(404).json({
+            const statusCode = error.status || 400;
+            res.status(statusCode).json({
                 status: 'fail',
                 message: error.message
             });

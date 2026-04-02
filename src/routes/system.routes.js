@@ -6,7 +6,7 @@ const router = express.Router();
 
 router.use(protect);
 
-// Allow access only for authorized roles
-router.get('/status', restrictTo('SUPER_ADMIN'), getSystemStatus);
+// Allow access for all authenticated roles to verify system health
+router.get('/status', restrictTo('SUPER_ADMIN', 'MANAGER', 'AGENT'), getSystemStatus);
 
 module.exports = router;

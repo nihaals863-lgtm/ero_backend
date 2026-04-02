@@ -106,9 +106,7 @@ class PropertyService {
         if (!contact) return;
 
         let newRole = contact.role;
-        if (contact.role === 'BUYER') {
-            newRole = 'BOTH';
-        } else if (!contact.role || contact.role === 'Contact') {
+        if (!contact.role || contact.role === 'Contact') {
             newRole = 'SELLER';
         }
 
@@ -124,25 +122,25 @@ class PropertyService {
     async createProperty(data, creatorId = null) {
         const clean = this._sanitize(data);
         
-        // Professional Model Enhancement: Mandatory Ownership & Role Validation (Rule #7 & #8)
+        // Professional Model Enhancement: Mandatory Ownership & Role Validation
         if (!clean.owner_id) {
-            throw new Error('Asset Error: Every professional property listing MUST be linked to an Owner (Seller).');
+            throw new Error('Asset Error: Owner (Seller) is mandatory. Please select a valid contact.');
         }
 
         const owner = await prisma.contact.findUnique({
             where: { id: clean.owner_id },
-            select: { status: true, role: true }
+            select: { status: true, role: true, name: true }
         });
 
-        if (!owner) throw new Error('Asset Error: The specified Owner contact does not exist.');
+        if (!owner) throw new Error(`Asset Error: The specified Owner (ID: ${clean.owner_id}) does not exist.`);
         
         if (owner.status !== 'ACTIVE') {
-            throw new Error('Protocol Breach: Only ACTIVE contacts can be assigned as property owners.');
+            throw new Error(`Protocol Breach: Contact "${owner.name}" is ${owner.status}. Only ACTIVE contacts can own property listings.`);
         }
 
-        const validSellerRoles = ['SELLER', 'BOTH'];
+        const validSellerRoles = ['SELLER'];
         if (!validSellerRoles.includes(owner.role)) {
-            throw new Error(`Role Conflict: Selected Owner has role "${owner.role}". Professional listings require a SELLER or BOTH role.`);
+            throw new Error(`Role Conflict: "${owner.name}" has role "${owner.role}". Listings require a SELLER role. (Requirement #2)`);
         }
 
         // If we have a authenticated creator, set them as the userId
@@ -179,9 +177,13 @@ class PropertyService {
                 include: { owner: true }
             });
         } else {
+            // AGENT Logic: See properties you own OR any AVAILABLE inventory (Acquisition Protocol support)
             properties = await prisma.property.findMany({
                 where: {
-                    owner: { assigned_to: id }
+                    OR: [
+                        { owner: { assigned_to: id } },
+                        { status: 'AVAILABLE', is_archived: false }
+                    ]
                 },
                 include: { owner: true }
             });
@@ -192,17 +194,25 @@ class PropertyService {
     async getPropertyById(id, user) {
         const property = await prisma.property.findUnique({
             where: { id: parseInt(id) },
-            include: { owner: true }
+            include: { 
+                owner: {
+                    include: {
+                        assignedTo: true
+                    }
+                }
+            }
         });
 
         if (!property) return null;
 
-        // RBAC Check
+        // RBAC Check: SUPER_ADMIN has full access
         if (user.role !== 'SUPER_ADMIN') {
             const isOwner = property.owner?.assigned_to === user.id;
             const isManagerOfOwner = property.owner?.assignedTo?.manager_id === user.id;
-            if (!isOwner && !isManagerOfOwner) {
-                const error = new Error("Access Denied");
+            const isAvailableInventory = property.status === 'AVAILABLE' && !property.is_archived;
+            
+            if (!isOwner && !isManagerOfOwner && !isAvailableInventory) {
+                const error = new Error("Access Denied: You do not have permission to view this property listing.");
                 error.status = 403;
                 throw error;
             }

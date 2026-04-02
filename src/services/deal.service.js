@@ -18,7 +18,11 @@ class DealService {
                 propertyId: deal.property_id || null,
                 buyerContactId: deal.buyer_contact_id || null,
                 visitDate: deal.visitDate || null,
-                visitTime: deal.visitTime || null
+                visitTime: deal.visitTime || null,
+                submittedAt: deal.submitted_at || null,
+                approvedAt: deal.approved_at || null,
+                approvedBy: deal.approved_by || null,
+                rejectionReason: deal.rejection_reason || null
             };
         } catch (e) {
             console.error("Deal Parse Error:", e);
@@ -26,33 +30,28 @@ class DealService {
         }
     }
 
-    _getStages(type) {
-        const BUYER_STAGES = ['INITIATED', 'VIEWING', 'OFFER', 'NEGOTIATION', 'AGREEMENT', 'WON', 'LOST'];
-        const SELLER_STAGES = ['INITIATED', 'LISTING', 'MARKETING', 'VIEWINGS', 'NEGOTIATION', 'AGREEMENT', 'WON', 'LOST'];
-        return type?.toUpperCase() === 'SELLER' ? SELLER_STAGES : BUYER_STAGES;
+    _getStages() {
+        return ['DRAFT', 'NEW', 'OPEN', 'IN_PROGRESS', 'COMPLETED_BY_AGENT', 'PENDING_APPROVAL', 'APPROVED', 'WON', 'REJECTED', 'LOST'];
     }
 
-    _validateTransition(currentStage, nextStage, role, type, isLegacy = false) {
-        const stages = this._getStages(type);
-        const normalizedCurrent = currentStage?.toUpperCase() || 'INITIATED';
+    _validateTransition(currentStage, nextStage, role, isLegacy = false) {
+        const stages = this._getStages();
+        const normalizedCurrent = currentStage?.toUpperCase() || 'DRAFT';
         const normalizedNext = nextStage?.toUpperCase();
 
-        // 1. Backward Compatibility
         if (isLegacy) return true;
-
         const currentIdx = stages.indexOf(normalizedCurrent);
         const nextIdx = stages.indexOf(normalizedNext);
 
         if (nextIdx === -1) return false;
-        
-        // Always allow moving to LOST
         if (normalizedNext === 'LOST') return true;
 
-        // Force forward progression
-        if (nextIdx < currentIdx) return false;
-
-        // 2. Role Gating: Agent cannot move to WON (requires Manager/Admin approval)
-        if (normalizedNext === 'WON' && role === 'AGENT') return false;
+        // AGENT Restrictions
+        if (role === 'AGENT') {
+            const forbiddenDirectToWon = normalizedNext === 'WON';
+            const forbiddenDirectToApproved = normalizedNext === 'APPROVED';
+            if (forbiddenDirectToWon || forbiddenDirectToApproved) return false;
+        }
 
         return true;
     }
@@ -62,105 +61,75 @@ class DealService {
         const creatorId = performer.id;
         const role = performer.role?.toUpperCase();
 
-        // 1. Structural Enforcement (Mandatory Rule #4 & #8)
-        // [MODEL NORMALIZATION] Accept 'contact_id' or 'buyer_contact_id' as the principal client
-        const clientId = data.contact_id || data.contactId || data.buyer_contact_id || data.buyerContactId;
+        // 1. Structural Enforcement (Mandatory Rule #5 & #6)
+        const buyerId = data.buyer_contact_id || data.buyerContactId || data.contact_id || data.contactId;
         const propertyId = data.property_id || data.propertyId;
-        const assignedToId = data.assigned_to || data.assignedTo || creatorId;
         const value = parseFloat(data.value || 0);
 
-        console.log(`[DEAL_SERVICE] Resolved Entities: ClientID=${clientId}, PropID=${propertyId}, AgentID=${assignedToId}`);
+        if (!buyerId) throw new Error('Identity Fault: A valid Buyer Contact ID is mandatory for deal protocols.');
+        if (!propertyId) throw new Error('Asset Fault: A specific Property ID must be linked to initialize a deal.');
 
-        if (!clientId || !propertyId) {
-            throw new Error('Protocol Violation: Professional deals MUST include both a Client (Buyer/Seller) and a Property.');
-        }
-        if (!assignedToId) {
-            throw new Error('Authority Breach: Every deal must have an explicitly assigned Agent.');
-        }
-
-        // 2. RBAC: Agent Reassignment Guard (Rule #1)
-        if (role === 'AGENT' && parseInt(assignedToId) !== creatorId) {
-            throw new Error('Authority Fault: Agents are not permitted to assign deals to other team members.');
-        }
-
-        // 3. Financial Protocol (Rule #9)
-        if (value <= 0) {
-            throw new Error('Financial Error: Deal value must be greater than zero for professional transactions.');
-        }
-
-        // 4. Data Integrity & Role Validation (Rule #3)
-        const [client, property] = await Promise.all([
-            prisma.contact.findUnique({ where: { id: parseInt(clientId) } }),
-            prisma.property.findUnique({ 
+        // 2. Fetch Entities with Integrity Locks (Requirement #5)
+        const [buyer, property] = await Promise.all([
+            prisma.contact.findUnique({ where: { id: parseInt(buyerId) } }),
+            prisma.property.findUnique({
                 where: { id: parseInt(propertyId) },
                 include: { owner: true }
             })
         ]);
 
-        if (!client || client.status !== 'ACTIVE') {
-            throw new Error('Client Error: Specified Client is invalid or inactive.');
-        }
-        if (!property) {
-            throw new Error('Asset Error: The specified Property does not exist.');
+        if (!buyer) throw new Error(`Identity Error: Buyer ID #${buyerId} not found.`);
+        if (buyer.status !== 'ACTIVE') throw new Error(`Protocol Violation: Buyer "${buyer.name}" is ${buyer.status}.`);
+        if (buyer.role !== 'BUYER') throw new Error(`Role Conflict: "${buyer.name}" is registered as ${buyer.role}. Only BUYER roles are permitted for acquisitions.`);
+
+        if (!property) throw new Error(`Asset Error: Property ID #${propertyId} not found.`);
+        
+        // [AUTO-RESOLUTION] Resolve Seller from Property Ownership (Mandatory Requirement #5)
+        const sellerId = property.owner_id || property.ownerId;
+        if (!sellerId) throw new Error('Integrity Fault: This property has no registered Listing Seller. Creation blocked.');
+
+        // [AGENT MAPPING] (Requirement #5)
+        // If lead_id exists, prefer lead.owner_id, else fallback to buyer.agent_id
+        let resolvedAgentId = buyer.agent_id || buyer.assigned_to;
+        if (data.lead_id) {
+            const lead = await prisma.lead.findUnique({ where: { id: parseInt(data.lead_id) } });
+            if (lead) resolvedAgentId = lead.owner_id || lead.assigned_agent_id || resolvedAgentId;
         }
         
-        // [MODEL HARDENING] Immutable Deal Type Detection
-        let dealType = (data.type || data.deal_type || '').toUpperCase();
-        const clientRole = client.role?.toUpperCase();
+        const finalAgentId = resolvedAgentId || creatorId;
 
-        if (!dealType) {
-            // Auto-detect if missing
-            if (clientRole === 'SELLER') dealType = 'SELLER';
-            else dealType = 'BUYER';
-        }
+        // 3. Financial Guard
+        if (value <= 0) throw new Error('Financial Error: Deal value must be greater than zero.');
 
-        if (!['BUYER', 'SELLER'].includes(dealType)) {
-            throw new Error(`Protocol Fault: "${dealType}" is not a valid deal type. Use BUYER or SELLER.`);
-        }
-
-        // 4.1 Contact Role Validation (Buyer Deal -> Buyer/Both, Seller Deal -> Seller/Both)
-        if (dealType === 'BUYER' && !['BUYER', 'BOTH'].includes(clientRole)) {
-            throw new Error(`Compatibility Fault: Cannot create a BUYER deal for a ${clientRole} contact.`);
-        }
-        if (dealType === 'SELLER' && !['SELLER', 'BOTH'].includes(clientRole)) {
-            throw new Error(`Compatibility Fault: Cannot create a SELLER deal for a ${clientRole} contact.`);
-        }
-
-        if (property.status === 'SOLD' && dealType === 'BUYER') {
-            throw new Error('Asset Lock: This property has already been sold and cannot be linked to new Buyer deals.');
-        }
-
-        // 4.2 Strict Resource Linking
-        if (dealType === 'SELLER' && !propertyId) {
-            throw new Error('Asset Requirement: SELLER deals (Listings) strictly require a linked Property ID.');
-        }
-
-        const isSellerDeal = dealType === 'SELLER';
-
-        // 5. Transaction Creation
+        // 4. Transaction Creation
         const deal = await prisma.deal.create({
             data: {
-                title: data.title || (isSellerDeal ? `Listing: ${property.title}` : `Purchase: ${property.title}`),
-                stage: "INITIATED",
-                priority: data.priority || "Medium",
-                notes: JSON.stringify(data.notes || []),
-                history: JSON.stringify([{ 
-                    stage: "INITIATED", 
-                    timestamp: new Date().toISOString(), 
-                    details: `Professional ${isSellerDeal ? 'Listing' : 'Acquisition'} Initiated` 
-                }]),
+                title: data.title || `Protocol: ${property.title} / ${buyer.name}`,
                 value: value,
-                type: dealType,
-                contact_id: parseInt(clientId), // Primary record link
-                buyer_contact_id: isSellerDeal ? null : parseInt(clientId), // Set if it is a Buyer deal
+                stage: 'DRAFT',
+                status: 'DRAFT',
+                priority: data.priority || 'Medium',
+                assigned_to: parseInt(finalAgentId),
+                agent_id: parseInt(finalAgentId),
                 property_id: parseInt(propertyId),
-                assigned_to: parseInt(assignedToId),
-                source: data.source || "MANUAL",
-                is_legacy: false
+                buyer_contact_id: parseInt(buyerId),
+                contact_id: parseInt(sellerId), // Seller is the primary workflow contact
+                type: 'BUYER',
+                source: data.source || 'MANUAL',
+                lead_id: data.lead_id ? parseInt(data.lead_id) : null,
+                notes: typeof data.notes === 'object' ? JSON.stringify(data.notes) : (data.notes || '[]'),
+                history: JSON.stringify([{
+                    stage: 'DRAFT',
+                    timestamp: new Date(),
+                    performer: performer.name,
+                    action: 'PROTOCOL_INITIATED',
+                    details: 'Strict relational mapping enforced.'
+                }])
             },
             include: { assignedTo: true, contact: true, property: { include: { owner: true } } }
         });
 
+        const isSellerDeal = deal.type === 'SELLER';
         await auditService.log({
             userId: creatorId,
             action: isSellerDeal ? 'CREATE_DEAL_LISTING' : 'CREATE_DEAL_ACQUISITION',
@@ -174,12 +143,19 @@ class DealService {
 
     async getAllDeals(user) {
         const { id, role } = user;
+        const dealInclude = {
+            assignedTo: true,
+            contact: true,
+            buyer: true,
+            property: { include: { owner: true } }
+        };
+
         let deals = [];
-        
+
         if (role === 'SUPER_ADMIN') {
             deals = await prisma.deal.findMany({
                 where: { isDeleted: false },
-                include: { assignedTo: true, contact: true, property: true }
+                include: dealInclude
             });
         } else if (role === 'MANAGER') {
             deals = await prisma.deal.findMany({
@@ -187,15 +163,22 @@ class DealService {
                     isDeleted: false,
                     OR: [
                         { assigned_to: id },
+                        { agent_id: id },
                         { assignedTo: { manager_id: id } }
                     ]
                 },
-                include: { assignedTo: true, contact: true, property: true }
+                include: dealInclude
             });
         } else {
             deals = await prisma.deal.findMany({
-                where: { assigned_to: id, isDeleted: false },
-                include: { assignedTo: true, contact: true, property: true }
+                where: {
+                    isDeleted: false,
+                    OR: [
+                        { assigned_to: id },
+                        { agent_id: id }
+                    ]
+                },
+                include: dealInclude
             });
         }
         return deals.map(d => this._parseDeal(d));
@@ -204,7 +187,12 @@ class DealService {
     async getDealById(id, user) {
         const deal = await prisma.deal.findUnique({
             where: { id: parseInt(id) },
-            include: { assignedTo: true, contact: true, property: true }
+            include: {
+                assignedTo: true,
+                contact: true,
+                buyer: true,
+                property: { include: { owner: true } }
+            }
         });
 
         if (!deal || deal.isDeleted) return null;
@@ -224,21 +212,21 @@ class DealService {
     }
 
     async updateDeal(id, data, performer) {
+        const isOverride = !!(data.isOverride || data.isAdminAction);
         const dealId = parseInt(id);
-        const currentDealRaw = await prisma.deal.findUnique({ 
+        const currentDealRaw = await prisma.deal.findUnique({
             where: { id: dealId },
             include: { assignedTo: true, property: true, contact: true }
         });
         if (!currentDealRaw) throw new Error("Deal not found");
-        
+
         const currentDeal = this._parseDeal(currentDealRaw);
         const role = performer.role.toUpperCase();
 
-        // 0. LEGACY / ORPHAN GUARD (Mandatory Requirement #4 & #9)
-        if (currentDealRaw.is_legacy_invalid || !currentDealRaw.contact) {
-            if (role !== 'SUPER_ADMIN' && role !== 'MANAGER') {
-                throw new Error("Record Locked: This is a legacy or orphan deal. Only a Manager or Admin can fix the contact link to unlock it.");
-            }
+        // 0. LOCK AFTER SUBMISSION (Requirement #3)
+        const isLockedStatus = ['PENDING_APPROVAL', 'APPROVED', 'WON'].includes(currentDeal.status?.toUpperCase());
+        if (isLockedStatus && role === 'AGENT') {
+            throw new Error(`Integrity Lock: Deal #${dealId} is currently ${currentDeal.status}. Editing is restricted during approval protocol.`);
         }
 
         // 1. RBAC & Transition Hardening
@@ -253,44 +241,63 @@ class DealService {
 
         // 1.2 Resource Modification Guard: Agent cannot change critical fields
         if (role === 'AGENT') {
-            const blocked = ['type', 'deal_type', 'value', 'assigned_to', 'assignedTo', 'contact_id', 'buyer_contact_id'];
+            const blocked = ['type', 'deal_type', 'value', 'assigned_to', 'assignedTo', 'contact_id', 'buyer_contact_id', 'agent_id', 'property_id'];
             const attempt = Object.keys(data).filter(k => blocked.includes(k));
             if (attempt.length > 0) {
-                throw new Error(`Authority Breach: Role 'AGENT' is restricted from modifying ${attempt.join(', ')}. Please contact a Manager.`);
+                throw new Error(`Authority Breach: Role 'AGENT' is restricted from modifying locked fields: ${attempt.join(', ')}.`);
             }
         }
 
-        // 2. Stage Transition Protocol
-        const isOverride = (data.isOverride || data.isAdminAction) && (role === 'SUPER_ADMIN' || role === 'MANAGER');
-        
-        if (data.stage && data.stage !== currentDeal.stage && !isOverride) {
-            const stages = this._getStages(currentDeal.type);
-            const currentIdx = stages.indexOf(currentDeal.stage?.toUpperCase() || 'INITIATED');
-            const isLegacyTransition = currentIdx === -1; 
+        // 2. Stage Transition & Approval Workflow (New Logic)
+        const targetStatus = data.status?.toUpperCase();
+        const targetStage = data.stage?.toUpperCase() || targetStatus;
 
-            if (!this._validateTransition(currentDeal.stage, data.stage, role, currentDeal.type, isLegacyTransition)) {
-                throw new Error(`Protocol Fault: Invalid transition from ${currentDeal.stage} to ${data.stage} for ${currentDeal.type} pipeline. Role: ${role}`);
+        if (targetStatus && targetStatus !== currentDeal.status) {
+            // Validate sequence
+            if (!this._validateTransition(currentDeal.status, targetStatus, role)) {
+                throw new Error(`Protocol Fault: Invalid transition from ${currentDeal.status} to ${targetStatus}.`);
+            }
+
+            // Handle Specific Transitions
+            if (targetStatus === 'PENDING_APPROVAL') {
+                const checkValue = data.value !== undefined ? parseFloat(data.value) : currentDeal.value;
+                if (checkValue <= 0) throw new Error("Financial Lock: Value must be > 0 to submit for approval.");
+                if (!currentDeal.property_id && !data.propertyId) throw new Error("Asset Lock: Property must be linked before submission.");
+                data.submitted_at = new Date();
+            }
+
+            if (targetStatus === 'APPROVED' || targetStatus === 'WON') {
+                if (role === 'AGENT') throw new Error("Access Denied: Agents cannot authorize deal approval.");
+                data.status = 'WON';
+                data.stage = 'WON';
+                data.approved_by = performer.id;
+                data.approved_at = new Date();
+                data.rejection_reason = null;
+            }
+
+            if (targetStatus === 'REJECTED') {
+                if (role === 'AGENT') throw new Error("Access Denied: Agents cannot reject deals.");
+                if (!data.rejection_reason) throw new Error("Correction Required: A reason must be provided for deal rejection.");
+                data.status = 'IN_PROGRESS'; // Move back to working state
+                data.stage = 'IN_PROGRESS';
             }
         }
 
         // 3. Financial Safeguards
         const newValue = data.value !== undefined ? parseFloat(data.value) : currentDeal.value;
-        if ((data.stage === 'WON' || data.status === 'WON') && newValue <= 0) {
-            throw new Error("Financial Lock: Deal value must be > 0 before closing.");
-        }
 
         // 4. Atomic WON Closing (Mandatory Requirement #6 & Conflict Resolution Rule #2)
         const isClosingAsWon = (data.status === 'WON' || data.stage === 'WON') && currentDeal.status !== 'WON';
-        
+
         if (isClosingAsWon) {
             if (role === 'AGENT' && !isOverride) throw new Error("Access Denied: Agents cannot close deals as WON.");
-            
+
             const targetPropertyId = data.propertyId ? parseInt(data.propertyId) : currentDeal.property_id;
             if (!targetPropertyId) throw new Error("Asset Requirement: A Property must be linked before closing.");
 
             return await prisma.$transaction(async (tx) => {
                 // 4.1 Asset Protection: Ensure property isn't sold
-                const property = await tx.property.findUnique({ 
+                const property = await tx.property.findUnique({
                     where: { id: targetPropertyId }
                 });
                 if (property?.status === 'SOLD') throw new Error("Asset Lock: This property is already SOLD.");
@@ -303,7 +310,8 @@ class DealService {
                         stage: 'WON',
                         value: newValue,
                         property_id: targetPropertyId,
-                        is_legacy: false, // Transition to modern model on close
+                        approved_by: data.approved_by || currentDeal.approved_by || performer.id,
+                        approved_at: data.approved_at || currentDeal.approved_at || new Date(),
                         history: JSON.stringify([
                             ...currentDeal.history,
                             { stage: 'WON', timestamp: new Date().toISOString(), performer: performer.name }
@@ -331,24 +339,18 @@ class DealService {
                     console.log(`[CONFLICT_RESOLVER] Automated resolution: ${conflictCount.count} competing deals marked LOST for Property #${targetPropertyId}`);
                 }
 
-                // 4.4 Update Property Status
-                await tx.property.update({
-                    where: { id: targetPropertyId },
-                    data: { status: 'SOLD' }
+                // 4.5 Automated Commission Ledgering (Requirement #7)
+                console.log(`[COMMISSION_TRIGGER] Generating revenue record for Deal #${dealId} (Agent #${updated.agent_id || updated.assigned_to})`);
+                await commissionService.createCommissionInTransaction(tx, {
+                    deal_id: dealId,
+                    agent_id: updated.agent_id || updated.assigned_to,
+                    amount: null // Service will auto-calculate
                 });
 
-                // 4.5 Commission Calculation & Idempotency (Rule #6 & #8)
-                const existingComm = await tx.commission.findFirst({ where: { deal_id: dealId } });
-                if (!existingComm) {
-                    await commissionService.createCommissionInTransaction(tx, {
-                        deal_id: updated.id,
-                        agent_id: updated.assigned_to,
-                        // Amount is auto-calculated from property.commissionValue in service
-                    });
-                }
-
-                return this._parseDeal(updated);
+                return updated;
             });
+
+            return this._parseDeal(closingResult);
         }
 
         // 5. Generic Update & REOPEN Logic
@@ -360,7 +362,7 @@ class DealService {
         if (data.propertyId) updateData.property_id = parseInt(data.propertyId);
         if (data.contact_id) updateData.contact_id = parseInt(data.contact_id);
         if (data.assigned_to) updateData.assigned_to = parseInt(data.assigned_to);
-        
+
         // REOPEN Logic: If status is explicitly changed back to OPEN or stage changed from terminal to active
         const isReopeningFromLost = currentDeal.status === 'LOST' && (data.status === 'OPEN' || (data.stage && data.stage !== 'LOST'));
         const isReopeningFromWon = currentDeal.status === 'WON' && (data.status === 'OPEN' || (data.stage && data.stage !== 'WON'));
@@ -376,16 +378,16 @@ class DealService {
         // Handle Visit Data (Mandatory Workflow Support)
         if (data.visitDate) updateData.visitDate = new Date(data.visitDate);
         if (data.visitTime !== undefined) updateData.visitTime = data.visitTime;
-        
+
         // Auto-clear legacy invalid if contact is fixed
         if (updateData.contact_id) updateData.is_legacy_invalid = false;
 
         if (data.stage && data.stage !== currentDeal.stage) {
             updateData.history = JSON.stringify([
                 ...currentDeal.history,
-                { 
-                    stage: data.stage, 
-                    timestamp: new Date().toISOString(), 
+                {
+                    stage: data.stage,
+                    timestamp: new Date().toISOString(),
                     prev: currentDeal.stage,
                     type: isOverride ? 'ADMIN_OVERRIDE' : 'WORKFLOW_TRANSITION'
                 }
@@ -440,7 +442,7 @@ class DealService {
         const currentDealRaw = await prisma.deal.findUnique({ where: { id: parseInt(id) } });
         const currentDeal = this._parseDeal(currentDealRaw);
         const notes = Array.isArray(currentDeal.notes) ? currentDeal.notes : [];
-        
+
         const updated = await prisma.deal.update({
             where: { id: parseInt(id) },
             data: {
@@ -479,6 +481,32 @@ class DealService {
         });
 
         return deletedDeal;
+    }
+    /**
+     * Identifies and flags legacy deals that do not comply with the new
+     * mandatory Buyer + Property relationship model.
+     */
+    async validateLegacyDeals() {
+        console.log(`[LEGACY_AUDIT] Initiating system-wide deal integrity check...`);
+        const deals = await prisma.deal.findMany({
+            where: { isDeleted: false, is_legacy_invalid: false }
+        });
+
+        let flaggedCount = 0;
+        for (const deal of deals) {
+            const hasBuyer = !!deal.buyer_contact_id;
+            const hasProperty = !!deal.property_id;
+
+            if (!hasBuyer || !hasProperty) {
+                await prisma.deal.update({
+                    where: { id: deal.id },
+                    data: { is_legacy_invalid: true }
+                });
+                flaggedCount++;
+            }
+        }
+        console.log(`[LEGACY_AUDIT] Audit Complete. ${flaggedCount} deals flagged as INVALID_LEGACY.`);
+        return { flagged: flaggedCount };
     }
 }
 

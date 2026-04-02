@@ -1,78 +1,56 @@
 const { PrismaClient } = require('@prisma/client');
 const prisma = new PrismaClient();
-const contactService = require('../src/services/contact.service');
 const propertyService = require('../src/services/property.service');
+const dealService = require('../src/services/deal.service');
 
 async function verify() {
-  try {
-    console.log('--- Verification Started ---');
+    console.log("--- STARTING INTEGRITY VERIFICATION ---");
+    const mockPerformer = { id: 1, name: "Super Admin", role: "SUPER_ADMIN" };
 
-    // 1. Test Normalization
-    const data = {
-      name: 'Normalization Test',
-      email: ' TEST@Example.COM ',
-      phone: ' +39 (333) 111-2222 ',
-      role: 'BUYER',
-      assigned_to: 1
-    };
-    const created = await contactService.createContact(data, 1);
-    console.log('Normalization Result:', { email: created.email, phone: created.phone });
-    if (created.email === 'test@example.com' && created.phone === '+393331112222') {
-        console.log('✅ Normalization: PASS');
-    } else {
-        console.error('❌ Normalization: FAIL');
-    }
-
-    // 2. Test Search (Before Archiving)
-    const searchResultsBefore = await contactService.getAllContacts({ id: 1, role: 'SUPER_ADMIN' }, { search: 'Normalization' });
-    if (searchResultsBefore.length > 0) {
-        console.log('✅ Universal Search (Active): PASS');
-    } else {
-        console.error('❌ Universal Search (Active): FAIL');
-    }
-
-    // 3. Test Soft Delete / Archiving
-    await contactService.deleteContact(created.id, { id: 1, role: 'SUPER_ADMIN' });
-    const archived = await prisma.contact.findUnique({ where: { id: created.id } });
-    if (archived.status === 'ARCHIVED' && archived.isDeleted) {
-        console.log('✅ Soft Delete (Archiving): PASS');
-    } else {
-        console.error('❌ Soft Delete (Archiving): FAIL');
-    }
-
-    // 4. Test Search (After Archiving - Default excludes it)
-    const searchResultsAfterDefault = await contactService.getAllContacts({ id: 1, role: 'SUPER_ADMIN' }, { search: 'Normalization' });
-    if (searchResultsAfterDefault.length === 0) {
-        console.log('✅ Search Filtering (Excludes Archived): PASS');
-    } else {
-        console.error('❌ Search Filtering (Excludes Archived): FAIL');
-    }
-
-    // 5. Test Search (After Archiving - Explicitly includes it)
-    const searchResultsAfterExplicit = await contactService.getAllContacts({ id: 1, role: 'SUPER_ADMIN' }, { search: 'Normalization', status: 'ARCHIVED' });
-    if (searchResultsAfterExplicit.length > 0) {
-        console.log('✅ Search Filtering (Explicitly Includes Archived): PASS');
-    } else {
-        console.error('❌ Search Filtering (Explicitly Includes Archived): FAIL');
-    }
-
-    // 6. Test Property Owner Guard
     try {
-        await propertyService.createProperty({
-            title: 'Test Guard Asset',
-            ownerId: created.id // Should fail because status is ARCHIVED
-        }, 1);
-        console.error('❌ Property Owner Guard: FAIL (Should have thrown error)');
-    } catch (e) {
-        console.log('✅ Property Owner Guard: PASS (Threw error as expected)');
-    }
+        console.log("\n1. Testing Property Creation without Owner...");
+        try {
+            await propertyService.createProperty({ title: "Orphan Property", price: 100 }, 1);
+            console.error("FAIL: Property created without owner!");
+        } catch (e) {
+            console.log("PASS: Blocked orphan property creation:", e.message);
+        }
 
-    console.log('--- Verification Complete ---');
-  } catch (err) {
-    console.error('Verification Script Error:', err);
-  } finally {
-    await prisma.$disconnect();
-  }
+        console.log("\n2. Testing Deal Creation without Property...");
+        try {
+            await dealService.createDeal({ buyer_contact_id: 1, value: 1000 }, mockPerformer);
+            console.error("FAIL: Deal created without property!");
+        } catch (e) {
+            console.log("PASS: Blocked deal without property:", e.message);
+        }
+
+        console.log("\n3. Testing Deal Auto-Mapping (Seller from Prop)...");
+        // Use a real prop/buyer if exist
+        const prop = await prisma.property.findFirst({ where: { NOT: { owner_id: null } } });
+        const buyer = await prisma.contact.findFirst({ where: { role: 'BUYER', status: 'ACTIVE' } });
+        
+        if (prop && buyer) {
+            const deal = await dealService.createDeal({
+                property_id: prop.id,
+                buyer_contact_id: buyer.id,
+                value: 500000
+            }, mockPerformer);
+            
+            if (deal.contact_id === prop.owner_id) {
+                console.log("PASS: Seller auto-resolved correctly.");
+            } else {
+                console.error(`FAIL: Seller mismatch!`);
+            }
+        } else {
+            console.log("SKIP: No active prop/buyer to test mapping.");
+        }
+
+    } catch (err) {
+        console.error("VERIFICATION SCRIPT ERROR:", err.message);
+    } finally {
+        await prisma.$disconnect();
+        console.log("\n--- VERIFICATION COMPLETE ---");
+    }
 }
 
 verify();

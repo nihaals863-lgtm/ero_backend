@@ -5,12 +5,23 @@ class SyncService {
      * Publish or Unpublish a property on a specific site.
      */
     async publishToSite(propertyId, siteKey, performerId) {
-        const propId = parseInt(propertyId);
-        const property = await prisma.property.findUnique({
-            where: { id: propId }
-        });
+        // Support searching by both numeric ID and slug
+        let propId = parseInt(propertyId);
+        let property;
 
-        if (!property) throw new Error('Property not found');
+        if (!isNaN(propId)) {
+            property = await prisma.property.findUnique({
+                where: { id: propId }
+            });
+        } else {
+            // Fallback: Try searching by slug if the propertyId is a string (e.g. CUID or Slug)
+            property = await prisma.property.findUnique({
+                where: { slug: propertyId }
+            });
+            if (property) propId = property.id;
+        }
+
+        if (!property) throw new Error(`Asset not found: No property matching ID or Slug "${propertyId}".`);
 
         // 1. Update Property Publishing State
         const publishing = property.publishing || {};

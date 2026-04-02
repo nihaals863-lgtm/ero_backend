@@ -28,8 +28,9 @@ const validateStatusTransition = (currentStatus, newStatus, userRole) => {
         // Agent must follow sequence: cannot skip to QUALIFIED from NEW (must go NEW -> CONTACTED -> QUALIFIED)
         if (target === 'QUALIFIED' && current !== 'CONTACTED') return false;
 
-        // Agent must be QUALIFIED to request conversion
+        // Agent can only REQUEST conversion or archival (Initiate phase)
         if (target === 'CONVERSION_REQUESTED' && current !== 'QUALIFIED') return false;
+        if (target === 'REQUESTED_LOST' && !['NEW', 'CONTACTED', 'QUALIFIED'].includes(current)) return false;
 
         return leadTransitions[current]?.includes(target) || false;
     }

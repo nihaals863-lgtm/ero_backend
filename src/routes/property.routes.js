@@ -11,8 +11,8 @@ router.use(protect);
 // Routes
 router.get('/', propertyController.getAllProperties);
 router.get('/:id', propertyController.getPropertyById);
-router.post('/', allowRoles('SUPER_ADMIN', 'MANAGER', 'AGENT'), propertyController.createProperty);
-router.patch('/:id', allowRoles('SUPER_ADMIN', 'MANAGER', 'AGENT'), propertyController.updateProperty);
+router.post('/', allowRoles('SUPER_ADMIN', 'MANAGER'), propertyController.createProperty);
+router.patch('/:id', allowRoles('SUPER_ADMIN', 'MANAGER'), propertyController.updateProperty);
 
 // Only Superadmin and Manager can delete properties
 router.delete('/:id', allowRoles('SUPER_ADMIN', 'MANAGER'), propertyController.deleteProperty);

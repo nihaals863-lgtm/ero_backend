@@ -61,9 +61,13 @@ class ConversionService {
                 }
             }
 
-            // 1.5 Validate Property ID
+            // 1.5 Validate Property ID (Mandatory Requirement #1)
             const propertyToLink = data.propertyId || lead.property_id;
             const parsedPropertyId = propertyToLink ? parseInt(propertyToLink, 10) : null;
+
+            if (!parsedPropertyId) {
+                throw new Error('Asset Required: A deal cannot be created without a linked property. Please select a property asset to continue conversion.');
+            }
 
             if (parsedPropertyId) {
                 const propertyExists = await tx.property.findUnique({
@@ -98,21 +102,15 @@ class ConversionService {
 
             // 3. Create OR Link Contact
             if (!contact) {
-                const role = (data.role || lead.inquiry_type || 'BUYER').toUpperCase();
-                const isBuyer = role === 'BUYER' || role === 'BOTH';
-                const isSeller = role === 'SELLER' || role === 'BOTH';
-
-                const buyerDetails = isBuyer ? {
+                // FIXED: Each contact from Lead must be BUYER only (Requirement #4)
+                const role = 'BUYER';
+                
+                const buyerDetails = {
                     budgetMin: lead.budget ? Number(lead.budget) * 0.8 : 0,
                     budgetMax: lead.budget ? Number(lead.budget) : 0,
                     preferredLocations: lead.location_interest ? [lead.location_interest] : [],
                     propertyTypeInterest: lead.property_type_interest || 'Residential'
-                } : null;
-
-                const sellerDetails = isSeller ? {
-                    property_to_sell: lead.property_id ? `Linked Asset #${lead.property_id}` : 'General Listing Intent',
-                    valuation_request: lead.message || 'No specific valuation details provided.'
-                } : null;
+                };
 
                 contact = await tx.contact.create({
                     data: {
@@ -125,9 +123,11 @@ class ConversionService {
                         status: 'ACTIVE',
                         lead_id: lead.id,
                         created_from_lead_id: lead.id,
+                        // FIXED: Agent who converts lead OWNS the contact (Requirement #2)
+                        agent_id: lead.owner_id || performer.id, 
                         assigned_to: data.assignedToId || lead.owner_id || performer.id,
-                        buyerDetails: buyerDetails ? JSON.stringify(buyerDetails) : null,
-                        sellerDetails: sellerDetails ? JSON.stringify(sellerDetails) : null
+                        buyerDetails: JSON.stringify(buyerDetails),
+                        sellerDetails: JSON.stringify({})
                     }
                 });
             } else {
@@ -136,33 +136,53 @@ class ConversionService {
                     where: { id: contact.id },
                     data: {
                         lead_id: lead.id,
-                        created_from_lead_id: lead.id
+                        created_from_lead_id: lead.id,
+                        // FIXED: Ensure agent ownership is preserved on reuse if missing
+                        agent_id: contact.agent_id || lead.owner_id || performer.id
                     }
                 });
             }
 
-            // 4. Create Deal (Mandatory Requirement: Deal MUST have Contact and AssignedTo)
-            const role = (data.role || lead.inquiry_type || 'BUYER').toUpperCase();
-            const isBuyer = role === 'BUYER' || role === 'BOTH';
-            const dealType = (lead.inquiry_type?.toUpperCase() === 'SELLER' || data.type?.toUpperCase() === 'SELLER') ? 'SELLER' : 'BUYER';
+            // 4. Create Deal (STRICT: No Property = No Deal)
+            // FIXED: Only create deal if property is selected (Requirement #3 & #5)
+            let deal = null;
+            if (parsedPropertyId) {
+                // Fetch property to resolve Seller (Requirement #5)
+                const property = await tx.property.findUnique({
+                    where: { id: parsedPropertyId },
+                    select: { owner_id: true }
+                });
 
-            const deal = await tx.deal.create({
-                data: {
-                    contact_id: Number(contact.id),
-                    buyer_contact_id: isBuyer ? Number(contact.id) : null,
-                    value: finalDealValue,
-                    status: 'OPEN',
-                    stage: 'INITIATED',
-                    type: dealType,
-                    assigned_to: data.assignedToId || Number(contact.assigned_to),
-                    property_id: parsedPropertyId,
-                    source: 'LEAD_CONVERSION',
-                    notes: JSON.stringify([]),
-                    history: JSON.stringify([
-                        { stage: 'INITIATED', timestamp: new Date().toISOString(), details: `Atomic conversion from ${role} Lead (${dealType} Deal)` }
-                    ])
+                if (!property || !property.owner_id) {
+                    throw new Error('Integrity Fault: The associated property has no registered Listing Seller. Conversion blocked.');
                 }
-            });
+
+                deal = await tx.deal.create({
+                    data: {
+                        // PRIMARY MAPPING (Requirement #5 & #8)
+                        contact_id: Number(property.owner_id), // Seller
+                        buyer_contact_id: Number(contact.id),  // Buyer
+                        property_id: parsedPropertyId,
+                        
+                        value: finalDealValue,
+                        status: 'DRAFT', // Pipeline starts at DRAFT (Requirement #1)
+                        stage: 'DRAFT',
+                        type: 'BUYER', 
+                        agent_id: contact.agent_id || lead.owner_id || performer.id,
+                        assigned_to: contact.agent_id || lead.owner_id || performer.id,
+                        source: 'LEAD_CONVERSION',
+                        lead_id: lead.id,
+                        notes: JSON.stringify([]),
+                        history: JSON.stringify([
+                            { 
+                                stage: 'DRAFT', 
+                                timestamp: new Date().toISOString(), 
+                                details: `Professional conversion from Lead #${lead.id}. Linked to Property #${parsedPropertyId} (Seller #${property.owner_id}).` 
+                            }
+                        ])
+                    }
+                });
+            }
 
             // 5. Update Lead Status & Tracking (Mandatory Requirement #2)
             const updatedLead = await tx.lead.update({
@@ -182,20 +202,23 @@ class ConversionService {
                     type: 'LEAD_CONVERSION',
                     details: JSON.stringify({
                         contact_id: contact.id,
-                        deal_id: deal.id,
-                        value: deal.value,
-                        action: 'LEAD_TO_CONTACT_DEAL'
+                        deal_id: deal ? deal.id : null,
+                        value: deal ? deal.value : 0,
+                        action: deal ? 'LEAD_TO_CONTACT_DEAL' : 'LEAD_TO_CONTACT_ONLY'
                     })
                 }
             });
 
             // 7. Notification
             if (lead.owner_id && lead.owner_id !== performer.id) {
+                const message = deal 
+                    ? `Success: Lead "${lead.name}" converted to Deal #${deal.id} by ${performer.name}.`
+                    : `Success: Lead "${lead.name}" converted to Contact #${contact.id} by ${performer.name}.`;
                 await tx.notification.create({
                     data: {
                         user_id: lead.owner_id,
                         type: 'CONVERSION_SUCCESS',
-                        message: `Success: Lead "${lead.name}" converted to Deal #${deal.id} by ${performer.name}.`
+                        message: message
                     }
                 });
             }

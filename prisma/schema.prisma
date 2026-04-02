@@ -49,10 +49,12 @@ model contact {
   lead_id              Int?
   is_internal          Boolean        @default(false)
   created_by           Int?
+  agent_id             Int?
   createdAt            DateTime       @default(now())
   updatedAt            DateTime       @updatedAt
   assignedTo           user           @relation("ContactAssignedTo", fields: [assigned_to], references: [id], map: "Contact_assigned_to_fkey")
   createdBy            user?          @relation("ContactCreatedBy", fields: [created_by], references: [id], map: "Contact_created_by_fkey")
+  mappedAgent          user?          @relation("ContactMappedAgent", fields: [agent_id], references: [id], map: "Contact_agent_id_fkey")
   fromLead             lead?          @relation("LeadConversion", fields: [created_from_lead_id], references: [id], map: "Contact_created_from_lead_id_fkey")
   leadReference        lead?          @relation("LeadReference", fields: [lead_id], references: [id], map: "Contact_lead_id_fkey")
   buyer_deals          deal[]         @relation("MatchedBuyer")
@@ -65,6 +67,7 @@ model contact {
   @@index([lead_id])
   @@index([assigned_to], map: "Contact_assigned_to_idx")
   @@index([created_from_lead_id], map: "Contact_created_from_lead_id_idx")
+  @@index([created_by], map: "Contact_created_by_fkey")
 }
 
 model deal {
@@ -80,7 +83,7 @@ model deal {
   isDeleted         Boolean     @default(false)
   deletedAt         DateTime?
   deletedBy         Int?
-  status            deal_status @default(OPEN)
+  status            deal_status @default(DRAFT)
   property_id       Int?
   assigned_to       Int
   createdAt         DateTime    @default(now())
@@ -93,9 +96,16 @@ model deal {
   is_legacy         Boolean     @default(false)
   visitDate         DateTime?
   visitTime         String?
-  commissions       commission?
   type              deal_type   @default(BUYER)
+  agent_id          Int?
+  submitted_at      DateTime?
+  approved_at       DateTime?
+  approved_by       Int?
+  rejection_reason  String?     @db.LongText
+  commissions       commission?
   assignedTo        user        @relation(fields: [assigned_to], references: [id], map: "Deal_assigned_to_fkey")
+  agent             user?       @relation("DealAgentOwnership", fields: [agent_id], references: [id], map: "Deal_agent_id_fkey")
+  approver          user?       @relation("DealApprover", fields: [approved_by], references: [id], map: "Deal_approved_by_fkey")
   buyer             contact?    @relation("MatchedBuyer", fields: [buyer_contact_id], references: [id], map: "Deal_buyer_contact_id_fkey")
   contact           contact     @relation("PrimaryClient", fields: [contact_id], references: [id], map: "Deal_contact_id_fkey")
   property          property?   @relation(fields: [property_id], references: [id], map: "Deal_property_id_fkey")
@@ -268,15 +278,18 @@ model user {
   updatedAt            DateTime       @updatedAt
   auditlog             auditlog[]
   commission           commission[]
-  deals                deal[]
-  createdContacts      contact[]      @relation("ContactCreatedBy")
   assignedContacts     contact[]      @relation("ContactAssignedTo")
+  createdContacts      contact[]      @relation("ContactCreatedBy")
+  deals                deal[]
   createdLeads         lead[]         @relation("lead_created_by_idTouser")
   managedLeads         lead[]         @relation("lead_manager_idTouser")
   ownedLeads           lead[]         @relation("lead_owner_idTouser")
   leadactivity         leadactivity[]
   notification         notification[]
   properties           property[]
+  ownedDeals           deal[]         @relation("DealAgentOwnership")
+  approvedDeals        deal[]         @relation("DealApprover")
+  mappedContacts       contact[]      @relation("ContactMappedAgent")
   manager              user?          @relation("userTouser", fields: [manager_id], references: [id], map: "User_manager_id_fkey")
   subordinates         user[]         @relation("userTouser")
 
@@ -330,20 +343,21 @@ enum user_role {
 }
 
 enum deal_status {
+  DRAFT
+  NEW
   OPEN
+  IN_PROGRESS
+  COMPLETED_BY_AGENT
+  PENDING_APPROVAL
+  APPROVED
   WON
+  REJECTED
   LOST
 }
 
 enum deal_type {
   BUYER
   SELLER
-}
-
-enum contact_role {
-  BUYER
-  SELLER
-  BOTH
 }
 
 enum contact_status {
@@ -373,4 +387,9 @@ enum lead_status {
   REQUESTED_LOST
   CONVERTED
   LOST
+}
+
+enum contact_role {
+  BUYER
+  SELLER
 }

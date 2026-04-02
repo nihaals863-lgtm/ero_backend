@@ -9,17 +9,26 @@ class CommissionService {
         const parsedAgentId = parseInt(agentId);
 
         let amount = data.amount ? parseFloat(data.amount) : 0;
+        let val = 0; // [FIX] Initialize to ensure it exists for the create call
         
         if (!amount && parsedDealId) {
             const deal = await tx.deal.findUnique({
                 where: { id: parsedDealId },
-                include: { property: true }
+                include: { property: true, agent: true }
             });
-            
+
+            if (!deal || !deal.approved_by) {
+                console.error(`[COMMISSION_BLOCK] Attempted to ledger commission for unapproved Deal #${parsedDealId}. (Mandatory Governance Block)`);
+                throw new Error("Financial Compliance: Commissions cannot be ledgered for unapproved protocols.");
+            }
+
+            // FIXED: Agent is derived from Deal Ownership (Requirement #7)
+            const resolvedAgentId = deal.agent_id || deal.assigned_to || agentId;
+
             if (deal && deal.value) {
                 const dealValue = parseFloat(deal.value);
                 const type = (deal.property && deal.property.commissionType) ? deal.property.commissionType : 'PERCENTAGE';
-                const val = (deal.property && deal.property.commissionValue != null) 
+                val = (deal.property && deal.property.commissionValue != null) 
                     ? parseFloat(deal.property.commissionValue) 
                     : 3.0;
                 
@@ -34,9 +43,9 @@ class CommissionService {
         return await tx.commission.create({
             data: {
                 deal_id: parsedDealId,
-                agent_id: parsedAgentId,
+                agent_id: parsedAgentId || resolvedAgentId,
                 amount: amount,
-                percentage: val, // [FIX] Store the percentage used for historical accuracy
+                percentage: val,
                 status: 'PENDING'
             }
         });
